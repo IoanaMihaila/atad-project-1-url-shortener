@@ -63,7 +63,7 @@ func (s *Store) Create(rawURL, customCode string) (Link, error) {
 	}
 
 	if customCode != "" {
-		if err := validateCode(customCode); err != nil {
+		if err := ValidateCode(customCode); err != nil {
 			return Link{}, err
 		}
 	}
@@ -210,7 +210,7 @@ func validateURL(raw string) error {
 	return nil
 }
 
-func validateCode(code string) error {
+func ValidateCode(code string) error {
 	if len(code) < MinCodeLength || len(code) > MaxCodeLength {
 		return fmt.Errorf("%w: code must be between %d and %d characters", ErrValidation, MinCodeLength, MaxCodeLength)
 	}

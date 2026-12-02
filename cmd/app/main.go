@@ -19,6 +19,7 @@ import (
 	"syscall"
 	"time"
 
+	"atad-project/internal/shortener"
 	"atad-project/internal/version"
 )
 
@@ -40,7 +41,43 @@ func run() error {
 	}
 
 	log := slog.New(slog.NewTextHandler(os.Stderr, nil))
+	store := shortener.NewStore()
 
+	mux := newMux(store)
+
+	srv := &http.Server{
+		Addr:         ":8080",
+		Handler:      mux,
+		ReadTimeout:  10 * time.Second,
+		WriteTimeout: 10 * time.Second,
+		IdleTimeout:  60 * time.Second,
+	}
+
+	// Shut down cleanly on Ctrl-C or on the signal Docker sends when stopping
+	// the container, so in-flight requests are allowed to finish.
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	errCh := make(chan error, 1)
+	go func() {
+		log.Info("listening", "addr", srv.Addr, "commit", version.Current().Commit)
+		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			errCh <- err
+		}
+	}()
+
+	select {
+	case err := <-errCh:
+		return err
+	case <-ctx.Done():
+		log.Info("shutting down")
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		return srv.Shutdown(shutdownCtx)
+	}
+}
+
+func newMux(store *shortener.Store) *http.ServeMux {
 	mux := http.NewServeMux()
 
 	// ---- the common contract: four routes, identical in every project -------
@@ -73,41 +110,116 @@ func run() error {
 	// state without restarting the container. If your project persists data,
 	// this clears what was persisted too.
 	mux.HandleFunc("POST /reset", func(w http.ResponseWriter, r *http.Request) {
-		// TODO: clear your own state here.
+		store.Reset()
 		w.WriteHeader(http.StatusNoContent)
 	})
 
 	// ---- your own routes go below -------------------------------------------
 
-	srv := &http.Server{
-		Addr:         ":8080",
-		Handler:      mux,
-		ReadTimeout:  10 * time.Second,
-		WriteTimeout: 10 * time.Second,
-		IdleTimeout:  60 * time.Second,
-	}
-
-	// Shut down cleanly on Ctrl-C or on the signal Docker sends when stopping
-	// the container, so in-flight requests are allowed to finish.
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
-
-	errCh := make(chan error, 1)
-	go func() {
-		log.Info("listening", "addr", srv.Addr, "commit", version.Current().Commit)
-		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			errCh <- err
+	mux.HandleFunc("POST /links", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			URL  string `json:"url"`
+			Code string `json:"code"`
 		}
-	}()
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeError(w, http.StatusBadRequest, "validation", "invalid JSON request body")
+			return
+		}
 
-	select {
-	case err := <-errCh:
-		return err
-	case <-ctx.Done():
-		log.Info("shutting down")
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		return srv.Shutdown(shutdownCtx)
+		link, err := store.Create(req.URL, req.Code)
+		if err != nil {
+			handleStoreError(w, err)
+			return
+		}
+
+		writeJSON(w, http.StatusCreated, map[string]any{
+			"id":         link.ID,
+			"code":       link.Code,
+			"url":        link.URL,
+			"created_at": link.CreatedAt.Format(time.RFC3339),
+		})
+	})
+
+	mux.HandleFunc("GET /links", func(w http.ResponseWriter, r *http.Request) {
+		links := store.List()
+		type linkItem struct {
+			ID        int    `json:"id"`
+			Code      string `json:"code"`
+			URL       string `json:"url"`
+			CreatedAt string `json:"created_at"`
+		}
+		out := make([]linkItem, 0, len(links))
+		for _, l := range links {
+			out = append(out, linkItem{
+				ID:        l.ID,
+				Code:      l.Code,
+				URL:       l.URL,
+				CreatedAt: l.CreatedAt.Format(time.RFC3339),
+			})
+		}
+		writeJSON(w, http.StatusOK, out)
+	})
+
+	mux.HandleFunc("GET /links/{code}/stats", func(w http.ResponseWriter, r *http.Request) {
+		code := r.PathValue("code")
+		stats, err := store.Stats(code)
+		if err != nil {
+			handleStoreError(w, err)
+			return
+		}
+
+		var lastVisit *string
+		if stats.LastVisitAt != nil {
+			formatted := stats.LastVisitAt.Format(time.RFC3339)
+			lastVisit = &formatted
+		}
+
+		writeJSON(w, http.StatusOK, map[string]any{
+			"code":          stats.Code,
+			"visits":        stats.Visits,
+			"last_visit_at": lastVisit,
+		})
+	})
+
+	mux.HandleFunc("DELETE /links/{code}", func(w http.ResponseWriter, r *http.Request) {
+		code := r.PathValue("code")
+		if err := store.Delete(code); err != nil {
+			handleStoreError(w, err)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	})
+
+	mux.HandleFunc("GET /{code}", func(w http.ResponseWriter, r *http.Request) {
+		code := r.PathValue("code")
+		if err := shortener.ValidateCode(code); err != nil {
+			writeError(w, http.StatusBadRequest, "validation", "malformed short code")
+			return
+		}
+
+		targetURL, err := store.Visit(code)
+		if err != nil {
+			handleStoreError(w, err)
+			return
+		}
+
+		w.Header().Set("Location", targetURL)
+		w.WriteHeader(http.StatusFound)
+	})
+
+	return mux
+}
+
+func handleStoreError(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, shortener.ErrValidation):
+		writeError(w, http.StatusBadRequest, "validation", err.Error())
+	case errors.Is(err, shortener.ErrConflict):
+		writeError(w, http.StatusConflict, "conflict", err.Error())
+	case errors.Is(err, shortener.ErrNotFound):
+		writeError(w, http.StatusNotFound, "not_found", err.Error())
+	default:
+		writeError(w, http.StatusInternalServerError, "internal", "unexpected server error")
 	}
 }
 
