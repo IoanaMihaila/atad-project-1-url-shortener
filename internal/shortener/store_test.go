@@ -2,6 +2,7 @@ package shortener
 
 import (
 	"errors"
+	"path/filepath"
 	"sync"
 	"testing"
 )
@@ -121,5 +122,42 @@ func TestConcurrentSameCustomCode(t *testing.T) {
 	if createdCount != 1 || conflictCount != goroutines-1 {
 		t.Fatalf("expected 1 creation and %d conflicts, got created=%d conflict=%d",
 			goroutines-1, createdCount, conflictCount)
+	}
+}
+
+func TestPersistenceAcrossRestart(t *testing.T) {
+	filePath := filepath.Join(t.TempDir(), "links.json")
+
+	// 1. Start first store instance, create a link, and record a visit
+	s1 := NewStore(filePath)
+	created, err := s1.Create("https://go.dev/doc/effective_go", "persist1")
+	if err != nil || created.ID != 1 {
+		t.Fatalf("failed to create link: %v", err)
+	}
+	if _, err := s1.Visit("persist1"); err != nil {
+		t.Fatalf("failed to visit link: %v", err)
+	}
+
+	// 2. Simulate container restart by creating a new Store pointing to the same file
+	s2 := NewStore(filePath)
+	stats, err := s2.Stats("persist1")
+	if err != nil {
+		t.Fatalf("expected persisted link after restart, got err: %v", err)
+	}
+	if stats.Visits != 1 || stats.LastVisitAt == nil {
+		t.Fatalf("expected 1 persisted visit after restart, got %+v", stats)
+	}
+
+	// Next created link after restart should continue ID sequence at 2
+	second, err := s2.Create("https://example.org", "persist2")
+	if err != nil || second.ID != 2 {
+		t.Fatalf("expected ID 2 after restart, got %+v, err=%v", second, err)
+	}
+
+	// 3. Reset clears persisted state too
+	s2.Reset()
+	s3 := NewStore(filePath)
+	if len(s3.List()) != 0 {
+		t.Fatalf("expected empty store after reset and restart")
 	}
 }
