@@ -2,10 +2,13 @@ package shortener
 
 import (
 	"crypto/rand"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math/big"
 	"net/url"
+	"os"
+	"path/filepath"
 	"sort"
 	"sync"
 	"time"
@@ -41,19 +44,83 @@ type LinkStats struct {
 	LastVisitAt *time.Time `json:"last_visit_at"`
 }
 
-// Store holds links safely for concurrent HTTP requests.
-type Store struct {
-	mu     sync.RWMutex
-	links  map[string]*Link
-	nextID int
+type persistedState struct {
+	NextID int              `json:"next_id"`
+	Links  map[string]*Link `json:"links"`
 }
 
-// NewStore creates an initialized empty Store.
-func NewStore() *Store {
-	return &Store{
-		links:  make(map[string]*Link),
-		nextID: 1,
+// Store holds links safely for concurrent HTTP requests and persists them to disk.
+type Store struct {
+	mu       sync.RWMutex
+	links    map[string]*Link
+	nextID   int
+	filePath string
+}
+
+// NewStore creates a Store, loading existing data from filePath if provided.
+func NewStore(filePath ...string) *Store {
+	var path string
+	if len(filePath) > 0 {
+		path = filePath[0]
 	}
+
+	s := &Store{
+		links:    make(map[string]*Link),
+		nextID:   1,
+		filePath: path,
+	}
+
+	if path != "" {
+		_ = s.loadFromDisk()
+	}
+
+	return s
+}
+
+func (s *Store) loadFromDisk() error {
+	data, err := os.ReadFile(s.filePath)
+	if err != nil {
+		return err
+	}
+
+	var state persistedState
+	if err := json.Unmarshal(data, &state); err != nil {
+		return err
+	}
+
+	if state.Links != nil {
+		s.links = state.Links
+	}
+	if state.NextID >= 1 {
+		s.nextID = state.NextID
+	}
+	return nil
+}
+
+func (s *Store) saveLocked() error {
+	if s.filePath == "" {
+		return nil
+	}
+
+	if err := os.MkdirAll(filepath.Dir(s.filePath), 0o755); err != nil {
+		return err
+	}
+
+	state := persistedState{
+		NextID: s.nextID,
+		Links:  s.links,
+	}
+
+	data, err := json.MarshalIndent(state, "", "  ")
+	if err != nil {
+		return err
+	}
+
+	tmpPath := s.filePath + ".tmp"
+	if err := os.WriteFile(tmpPath, data, 0o644); err != nil {
+		return err
+	}
+	return os.Rename(tmpPath, s.filePath)
 }
 
 // Create validates the URL and optional custom code, stores the link, and returns a copy.
@@ -94,6 +161,12 @@ func (s *Store) Create(rawURL, customCode string) (Link, error) {
 	s.nextID++
 	s.links[code] = link
 
+	if err := s.saveLocked(); err != nil {
+		delete(s.links, code)
+		s.nextID--
+		return Link{}, err
+	}
+
 	return *link, nil
 }
 
@@ -110,6 +183,7 @@ func (s *Store) Visit(code string) (string, error) {
 	now := time.Now().UTC()
 	link.Visits++
 	link.LastVisitAt = &now
+	_ = s.saveLocked()
 
 	return link.URL, nil
 }
@@ -158,6 +232,7 @@ func (s *Store) Delete(code string) error {
 	}
 
 	delete(s.links, code)
+	_ = s.saveLocked()
 	return nil
 }
 
@@ -168,6 +243,7 @@ func (s *Store) Reset() {
 
 	s.links = make(map[string]*Link)
 	s.nextID = 1
+	_ = s.saveLocked()
 }
 
 func (s *Store) generateUniqueCodeLocked() (string, error) {

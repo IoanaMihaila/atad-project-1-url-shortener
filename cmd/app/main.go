@@ -41,7 +41,11 @@ func run() error {
 	}
 
 	log := slog.New(slog.NewTextHandler(os.Stderr, nil))
-	store := shortener.NewStore()
+	dataFile := os.Getenv("DATA_FILE")
+	if dataFile == "" {
+		dataFile = "/tmp/links.json"
+	}
+	store := shortener.NewStore(dataFile)
 
 	mux := newMux(store)
 
